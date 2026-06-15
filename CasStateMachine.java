@@ -12,11 +12,11 @@ public class CasStateMachine implements StateMachine {
 
     private static final class Snapshot {
         final State state;
-        final List<TransactionLog.Entry> recentLogs;
+        final List<String> recentLogIds;
 
-        Snapshot(State state, List<TransactionLog.Entry> recentLogs) {
+        Snapshot(State state, List<String> recentLogIds) {
             this.state = state;
-            this.recentLogs = Collections.unmodifiableList(new ArrayList<>(recentLogs));
+            this.recentLogIds = Collections.unmodifiableList(new ArrayList<>(recentLogIds));
         }
     }
 
@@ -102,12 +102,12 @@ public class CasStateMachine implements StateMachine {
             TransactionLog.Entry logEntry = transactionLog.createEntry(
                     transition.getFrom(), transition.getTo(), event, context);
 
-            List<TransactionLog.Entry> newLogs = new ArrayList<>(currentSnapshot.recentLogs);
-            if (newLogs.size() >= MAX_RECENT_LOGS) {
-                newLogs = newLogs.subList(newLogs.size() - MAX_RECENT_LOGS + 1, newLogs.size());
+            List<String> newLogIds = new ArrayList<>(currentSnapshot.recentLogIds);
+            if (newLogIds.size() >= MAX_RECENT_LOGS) {
+                newLogIds = newLogIds.subList(newLogIds.size() - MAX_RECENT_LOGS + 1, newLogIds.size());
             }
-            newLogs.add(logEntry);
-            Snapshot newSnapshot = new Snapshot(transition.getTo(), newLogs);
+            newLogIds.add(logEntry.getTransactionId());
+            Snapshot newSnapshot = new Snapshot(transition.getTo(), newLogIds);
 
             if (snapshotRef.compareAndSet(currentSnapshot, newSnapshot)) {
                 Throwable sideEffectError = null;
@@ -135,6 +135,8 @@ public class CasStateMachine implements StateMachine {
                             transition.getFrom(), transition.getTo(), event, sideEffectError);
                 }
                 return TransitionResult.success(transition.getFrom(), transition.getTo(), event);
+            } else {
+                transactionLog.removeEntry(logEntry.getTransactionId());
             }
         }
 
@@ -148,26 +150,31 @@ public class CasStateMachine implements StateMachine {
 
     @Override
     public void retryFailedSideEffects(int maxRetries) {
-        for (TransactionLog.Entry entry : transactionLog.getAllLogs().values()) {
-            if (entry.getSideEffectStatus() == TransactionLog.SideEffectStatus.FAILED
-                    && entry.getRetryCount() < maxRetries) {
-                SideEffectHandler handler = sideEffectHandlers.get(entry.getEvent());
-                if (handler != null) {
-                    try {
-                        entry.resetForRetry();
-                        handler.execute(
-                                entry.getTransactionId(),
-                                entry.getFromState(),
-                                entry.getToState(),
-                                entry.getEvent(),
-                                entry.getContext()
-                        );
-                        entry.markSuccess();
-                    } catch (Exception e) {
-                        entry.markFailed(e.getMessage());
+        for (int round = 0; round < maxRetries; round++) {
+            boolean anyRetried = false;
+            for (TransactionLog.Entry entry : transactionLog.getAllLogs().values()) {
+                if (entry.getSideEffectStatus() == TransactionLog.SideEffectStatus.FAILED
+                        && entry.getRetryCount() < maxRetries) {
+                    SideEffectHandler handler = sideEffectHandlers.get(entry.getEvent());
+                    if (handler != null) {
+                        try {
+                            entry.resetForRetry();
+                            handler.execute(
+                                    entry.getTransactionId(),
+                                    entry.getFromState(),
+                                    entry.getToState(),
+                                    entry.getEvent(),
+                                    entry.getContext()
+                            );
+                            entry.markSuccess();
+                        } catch (Exception e) {
+                            entry.markFailed(e.getMessage());
+                        }
+                        anyRetried = true;
                     }
                 }
             }
+            if (!anyRetried) break;
         }
     }
 }

@@ -78,8 +78,11 @@ class StateMachine:
 class CasStateMachine(StateMachine):
     """
     基于 CAS 模式的无锁状态机。
-    使用细粒度锁仅保护 compare_and_set 操作 + 日志创建（模拟 CPU 级 CAS），
-    副作用在锁外执行，保证高并发下的吞吐量。
+
+    关键设计:
+    1. 日志条目仅在 CAS 成功后才真正保留; CAS 失败时立即删除孤儿日志
+    2. 副作用在 CAS 成功后执行，日志状态准确反映: PENDING → SUCCESS / FAILED
+    3. 没有副作用时，CAS 成功后直接标记 SUCCESS
     """
 
     @dataclass(frozen=True)
@@ -91,7 +94,7 @@ class CasStateMachine(StateMachine):
 
     def __init__(self, object_id: str, initial_state: State, transitions: List[Transition]):
         super().__init__(object_id, initial_state, transitions)
-        self._cas_lock = threading.Lock()  # 只保护 CAS 操作本身（模拟 CPU CAS 指令）
+        self._cas_lock = threading.Lock()
         self._snapshot = CasStateMachine._Snapshot(initial_state, ())
 
     @property
@@ -143,12 +146,13 @@ class CasStateMachine(StateMachine):
                     return TransitionResult.ok_with_side_effect_error(
                         transition.from_state, transition.to_state, evt, side_effect_err)
                 return TransitionResult.ok(transition.from_state, transition.to_state, evt)
+            else:
+                self.transaction_log.remove_entry(log_entry.transaction_id)
 
         final = self.current_state
         return TransitionResult.conflict(final, final, evt)
 
     def _compare_and_set(self, expected: _Snapshot, desired: _Snapshot) -> bool:
-        """模拟 CPU 的 CAS 指令。锁仅在这个极短的比较-赋值期间持有。"""
         with self._cas_lock:
             if self._snapshot is expected:
                 self._snapshot = desired
@@ -159,8 +163,15 @@ class CasStateMachine(StateMachine):
 class LockStateMachine(StateMachine):
     """
     基于 ReentrantLock 的有锁状态机。
-    STRICT 模式：锁覆盖状态变更+日志+副作用（失败回滚状态）
-    RELAXED 模式：锁仅覆盖状态变更+日志，副作用在锁外执行
+
+    STRICT 模式:
+      - 锁内执行副作用 → 失败则回滚状态 + 标记日志为 ROLLED_BACK
+      - 日志绝不会留在 PENDING 状态
+
+    RELAXED 模式:
+      - 锁内仅做状态变更 + 创建日志(PENDING)
+      - 锁外执行副作用 → 成功标 SUCCESS / 失败标 FAILED
+      - 日志状态准确反映: PENDING → SUCCESS / FAILED
     """
 
     class Mode:
@@ -204,23 +215,28 @@ class LockStateMachine(StateMachine):
 
             handler = self._side_effects.get(evt)
 
-            if self._mode == LockStateMachine.Mode.STRICT and handler is not None:
-                try:
-                    handler(
-                        log_entry.transaction_id,
-                        transition.from_state,
-                        transition.to_state,
-                        evt,
-                        context
-                    )
+            if self._mode == LockStateMachine.Mode.STRICT:
+                if handler is not None:
+                    try:
+                        handler(
+                            log_entry.transaction_id,
+                            transition.from_state,
+                            transition.to_state,
+                            evt,
+                            context
+                        )
+                        log_entry.mark_success()
+                    except Exception as e:
+                        self._state = previous
+                        log_entry.mark_rolled_back(f"副作用失败，状态已回滚: {e}")
+                        return TransitionResult.invalid(
+                            previous, evt, f"副作用执行失败，状态已回滚: {e}")
+                else:
                     log_entry.mark_success()
-                except Exception as e:
-                    self._state = previous
-                    return TransitionResult.invalid(
-                        previous, evt, f"副作用执行失败，状态已回滚: {e}")
                 return TransitionResult.ok(previous, transition.to_state, evt)
+
             else:
-                log_entry.mark_success()
+                pass
 
         if self._mode == LockStateMachine.Mode.RELAXED and handler is not None:
             side_effect_err = None
@@ -240,5 +256,8 @@ class LockStateMachine(StateMachine):
             if side_effect_err is not None:
                 return TransitionResult.ok_with_side_effect_error(
                     previous, transition.to_state, evt, side_effect_err)
+
+        if self._mode == LockStateMachine.Mode.RELAXED and handler is None:
+            log_entry.mark_success()
 
         return TransitionResult.ok(previous, transition.to_state, evt)

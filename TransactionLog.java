@@ -8,9 +8,20 @@ import java.util.concurrent.atomic.AtomicReference;
 public class TransactionLog {
 
     public enum SideEffectStatus {
-        PENDING,
-        SUCCESS,
-        FAILED
+        PENDING("待执行"),
+        SUCCESS("成功"),
+        FAILED("失败"),
+        ROLLED_BACK("已回滚");
+
+        private final String description;
+
+        SideEffectStatus(String description) {
+            this.description = description;
+        }
+
+        public String getDescription() {
+            return description;
+        }
     }
 
     public static class Entry {
@@ -58,6 +69,12 @@ public class TransactionLog {
             this.retryCount.incrementAndGet();
         }
 
+        void markRolledBack(String reason) {
+            this.sideEffectStatus.set(SideEffectStatus.ROLLED_BACK);
+            this.lastError = reason;
+            this.completedAt = Instant.now();
+        }
+
         void resetForRetry() {
             this.sideEffectStatus.set(SideEffectStatus.PENDING);
         }
@@ -69,6 +86,10 @@ public class TransactionLog {
         Entry entry = new Entry(from, to, event, context);
         logs.put(entry.getTransactionId(), entry);
         return entry;
+    }
+
+    public boolean removeEntry(String transactionId) {
+        return logs.remove(transactionId) != null;
     }
 
     public Entry getEntry(String transactionId) {
@@ -95,5 +116,15 @@ public class TransactionLog {
         return logs.values().stream()
                 .filter(e -> e.getSideEffectStatus() == SideEffectStatus.SUCCESS)
                 .count();
+    }
+
+    public long countRolledBack() {
+        return logs.values().stream()
+                .filter(e -> e.getSideEffectStatus() == SideEffectStatus.ROLLED_BACK)
+                .count();
+    }
+
+    public int size() {
+        return logs.size();
     }
 }

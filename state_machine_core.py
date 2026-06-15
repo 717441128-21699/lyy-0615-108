@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -33,6 +34,7 @@ class SideEffectStatus(Enum):
     PENDING = "待执行"
     SUCCESS = "成功"
     FAILED = "失败"
+    ROLLED_BACK = "已回滚"
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,11 @@ class TransactionLogEntry:
         self.last_error = error
         self._retry_count += 1
 
+    def mark_rolled_back(self, reason: str):
+        self._status = SideEffectStatus.ROLLED_BACK
+        self.last_error = reason
+        self.completed_at = datetime.now()
+
     def reset_for_retry(self):
         self._status = SideEffectStatus.PENDING
 
@@ -130,17 +137,24 @@ class TransactionLogEntry:
 class TransactionLog:
     def __init__(self):
         self._logs: Dict[str, TransactionLogEntry] = {}
+        self._lock = threading.Lock()
 
     def create_entry(self, from_s: State, to_s: State, evt: Event, ctx: Any) -> TransactionLogEntry:
         entry = TransactionLogEntry(from_s, to_s, evt, ctx)
-        self._logs[entry.transaction_id] = entry
+        with self._lock:
+            self._logs[entry.transaction_id] = entry
         return entry
+
+    def remove_entry(self, tx_id: str) -> bool:
+        with self._lock:
+            return self._logs.pop(tx_id, None) is not None
 
     def get(self, tx_id: str) -> Optional[TransactionLogEntry]:
         return self._logs.get(tx_id)
 
     def all(self) -> List[TransactionLogEntry]:
-        return list(self._logs.values())
+        with self._lock:
+            return list(self._logs.values())
 
     def count_pending(self) -> int:
         return sum(1 for e in self._logs.values() if e.status == SideEffectStatus.PENDING)
@@ -150,6 +164,9 @@ class TransactionLog:
 
     def count_success(self) -> int:
         return sum(1 for e in self._logs.values() if e.status == SideEffectStatus.SUCCESS)
+
+    def count_rolled_back(self) -> int:
+        return sum(1 for e in self._logs.values() if e.status == SideEffectStatus.ROLLED_BACK)
 
     def __len__(self) -> int:
         return len(self._logs)

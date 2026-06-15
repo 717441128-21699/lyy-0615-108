@@ -88,6 +88,10 @@ public class LockStateMachine implements StateMachine {
 
     @Override
     public TransitionResult fireEvent(Event event, Object context) {
+        State previous;
+        TransactionLog.Entry logEntry;
+        SideEffectHandler handler;
+
         lock.lock();
         try {
             Optional<Transition> transitionOpt = findTransition(currentState, event);
@@ -100,86 +104,96 @@ public class LockStateMachine implements StateMachine {
             }
 
             Transition transition = transitionOpt.get();
-            TransactionLog.Entry logEntry = transactionLog.createEntry(
+            logEntry = transactionLog.createEntry(
                     transition.getFrom(), transition.getTo(), event, context);
 
-            State previous = currentState;
+            previous = currentState;
             currentState = transition.getTo();
+            handler = sideEffectHandlers.get(event);
 
-            Throwable sideEffectError = null;
-            SideEffectHandler handler = sideEffectHandlers.get(event);
-
-            if (consistencyMode == ConsistencyMode.STRICT && handler != null) {
-                try {
-                    handler.execute(
-                            logEntry.getTransactionId(),
-                            transition.getFrom(),
-                            transition.getTo(),
-                            event,
-                            context
-                    );
+            if (consistencyMode == ConsistencyMode.STRICT) {
+                if (handler != null) {
+                    try {
+                        handler.execute(
+                                logEntry.getTransactionId(),
+                                transition.getFrom(),
+                                transition.getTo(),
+                                event,
+                                context
+                        );
+                        logEntry.markSuccess();
+                    } catch (Exception e) {
+                        currentState = previous;
+                        logEntry.markRolledBack("副作用失败，状态已回滚: " + e.getMessage());
+                        return TransitionResult.invalid(
+                                previous, event,
+                                "副作用执行失败，状态已回滚: " + e.getMessage()
+                        );
+                    }
+                } else {
                     logEntry.markSuccess();
-                } catch (Exception e) {
-                    currentState = previous;
-                    return TransitionResult.invalid(
-                            previous, event,
-                            "副作用执行失败，状态已回滚: " + e.getMessage()
-                    );
                 }
                 return TransitionResult.success(previous, transition.getTo(), event);
-            } else {
-                logEntry.markSuccess();
             }
-
-            if (consistencyMode == ConsistencyMode.RELAXED && handler != null) {
-                try {
-                    handler.execute(
-                            logEntry.getTransactionId(),
-                            transition.getFrom(),
-                            transition.getTo(),
-                            event,
-                            context
-                    );
-                    logEntry.markSuccess();
-                } catch (Exception e) {
-                    logEntry.markFailed(e.getMessage());
-                    sideEffectError = e;
-                }
-            }
-
-            if (sideEffectError != null) {
-                return TransitionResult.successWithSideEffectError(
-                        previous, transition.getTo(), event, sideEffectError);
-            }
-            return TransitionResult.success(previous, transition.getTo(), event);
 
         } finally {
             lock.unlock();
         }
+
+        if (consistencyMode == ConsistencyMode.RELAXED && handler != null) {
+            Throwable sideEffectError = null;
+            try {
+                handler.execute(
+                        logEntry.getTransactionId(),
+                        logEntry.getFromState(),
+                        logEntry.getToState(),
+                        event,
+                        context
+                );
+                logEntry.markSuccess();
+            } catch (Exception e) {
+                logEntry.markFailed(e.getMessage());
+                sideEffectError = e;
+            }
+
+            if (sideEffectError != null) {
+                return TransitionResult.successWithSideEffectError(
+                        previous, currentState, event, sideEffectError);
+            }
+        } else if (consistencyMode == ConsistencyMode.RELAXED) {
+            logEntry.markSuccess();
+        }
+
+        return TransitionResult.success(previous, currentState, event);
     }
 
     @Override
     public void retryFailedSideEffects(int maxRetries) {
-        for (TransactionLog.Entry entry : transactionLog.getAllLogs().values()) {
-            if (entry.getSideEffectStatus() == TransactionLog.SideEffectStatus.FAILED
-                    && entry.getRetryCount() < maxRetries) {
-                SideEffectHandler handler = sideEffectHandlers.get(entry.getEvent());
-                if (handler != null) {
-                    try {
-                        entry.resetForRetry();
-                        handler.execute(
-                                entry.getTransactionId(),
-                                entry.getFromState(),
-                                entry.getToState(),
-                                entry.getEvent(),
-                                entry.getContext()
-                        );
-                        entry.markSuccess();
-                    } catch (Exception e) {
-                        entry.markFailed(e.getMessage());
+        for (int round = 0; round < maxRetries; round++) {
+            boolean anyRetried = false;
+            for (TransactionLog.Entry entry : transactionLog.getAllLogs().values()) {
+                if (entry.getSideEffectStatus() == TransactionLog.SideEffectStatus.FAILED
+                        && entry.getRetryCount() < maxRetries) {
+                    SideEffectHandler handler = sideEffectHandlers.get(entry.getEvent());
+                    if (handler != null) {
+                        try {
+                            entry.resetForRetry();
+                            handler.execute(
+                                    entry.getTransactionId(),
+                                    entry.getFromState(),
+                                    entry.getToState(),
+                                    entry.getEvent(),
+                                    entry.getContext()
+                            );
+                            entry.markSuccess();
+                        } catch (Exception e) {
+                            entry.markFailed(e.getMessage());
+                        }
+                        anyRetried = true;
                     }
                 }
             }
+            if (!anyRetried) break;
         }
     }
 }
