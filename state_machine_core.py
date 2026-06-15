@@ -39,6 +39,19 @@ class SideEffectStatus(Enum):
     SUCCESS = "成功"
     FAILED = "失败"
     ROLLED_BACK = "已回滚"
+    DEAD_LETTER = "已死信"
+
+
+class TimelineEventType(Enum):
+    TRANSITION = "状态转换"
+    RESTORED = "恢复接管"
+    START_ATTEMPT = "开始尝试"
+    BACKOFF_WAIT = "退避等待"
+    SUCCESS_RESULT = "执行成功"
+    FAILED_RESULT = "执行失败"
+    ROLLED_BACK_RESULT = "已回滚"
+    DEAD_LETTER_RESULT = "达到死信"
+    RECOVERY_COMPLETED = "恢复完成"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -101,13 +114,39 @@ SideEffectHandler = Callable[[str, State, State, Event, Any], None]
 
 
 # ─────────────────────────────────────────────────────────────
-#  事务日志条目
+#  事务日志条目（带尝试时间线）
 # ─────────────────────────────────────────────────────────────
+
+@dataclass
+class TimelineEvent:
+    type: TimelineEventType
+    at: datetime
+    detail: str = ""
+    attempt_no: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "type": self.type.name,
+            "at": self.at.isoformat(),
+            "detail": self.detail,
+            "attempt_no": self.attempt_no,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TimelineEvent":
+        return cls(
+            type=TimelineEventType[data["type"]],
+            at=datetime.fromisoformat(data["at"]),
+            detail=data.get("detail", ""),
+            attempt_no=data.get("attempt_no"),
+        )
+
 
 class TransactionLogEntry:
     __slots__ = ("transaction_id", "object_id", "from_state", "to_state", "event",
                  "context", "created_at", "_status", "_retry_count",
-                 "completed_at", "last_error")
+                 "completed_at", "last_error", "attempt_timeline",
+                 "_timeline_lock")
 
     def __init__(self, object_id: str, from_s: State, to_s: State, evt: Event,
                  ctx: Any, existing_id: Optional[str] = None,
@@ -124,6 +163,14 @@ class TransactionLogEntry:
         self._retry_count = 0
         self.completed_at = None
         self.last_error = None
+        self.attempt_timeline: List[TimelineEvent] = [
+            TimelineEvent(
+                type=TimelineEventType.TRANSITION,
+                at=self.created_at,
+                detail=f"{from_s.name} → {to_s.name} (via {evt.value})"
+            )
+        ]
+        self._timeline_lock = threading.Lock()
 
     @property
     def status(self) -> SideEffectStatus:
@@ -133,19 +180,49 @@ class TransactionLogEntry:
     def retry_count(self) -> int:
         return self._retry_count
 
+    def add_timeline(self, ev: TimelineEvent):
+        with self._timeline_lock:
+            self.attempt_timeline.append(ev)
+
     def mark_success(self):
         self._status = SideEffectStatus.SUCCESS
         self.completed_at = datetime.now()
+        self.add_timeline(TimelineEvent(
+            type=TimelineEventType.SUCCESS_RESULT,
+            at=self.completed_at,
+            detail="副作用执行成功"
+        ))
 
-    def mark_failed(self, error: str):
+    def mark_failed(self, error: str, attempt_no: Optional[int] = None):
         self._status = SideEffectStatus.FAILED
         self.last_error = error
         self._retry_count += 1
+        self.add_timeline(TimelineEvent(
+            type=TimelineEventType.FAILED_RESULT,
+            at=datetime.now(),
+            detail=error,
+            attempt_no=attempt_no if attempt_no is not None else self._retry_count,
+        ))
 
     def mark_rolled_back(self, reason: str):
         self._status = SideEffectStatus.ROLLED_BACK
         self.last_error = reason
         self.completed_at = datetime.now()
+        self.add_timeline(TimelineEvent(
+            type=TimelineEventType.ROLLED_BACK_RESULT,
+            at=self.completed_at,
+            detail=reason,
+        ))
+
+    def mark_dead_letter(self, reason: str):
+        self._status = SideEffectStatus.DEAD_LETTER
+        self.last_error = reason
+        self.completed_at = datetime.now()
+        self.add_timeline(TimelineEvent(
+            type=TimelineEventType.DEAD_LETTER_RESULT,
+            at=self.completed_at,
+            detail=reason,
+        ))
 
     def reset_for_retry(self):
         self._status = SideEffectStatus.PENDING
@@ -164,6 +241,7 @@ class TransactionLogEntry:
             "retry_count": self._retry_count,
             "last_error": self.last_error,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "attempt_timeline": [e.to_dict() for e in self.attempt_timeline],
         }
         try:
             json.dumps(self.context)
@@ -188,11 +266,51 @@ class TransactionLogEntry:
         entry.last_error = data.get("last_error")
         if data.get("completed_at"):
             entry.completed_at = datetime.fromisoformat(data["completed_at"])
+        if data.get("attempt_timeline"):
+            entry.attempt_timeline = [TimelineEvent.from_dict(t)
+                                      for t in data["attempt_timeline"]]
         return entry
 
 
 # ─────────────────────────────────────────────────────────────
-#  事务日志容器（带查询/持久化）
+#  恢复调度结果
+# ─────────────────────────────────────────────────────────────
+
+@dataclass
+class RecoveryResult:
+    taken_over: int = 0
+    success: int = 0
+    failed_after_recovery: int = 0
+    dead_letter: int = 0
+    still_pending: int = 0
+    per_object: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    per_event: Dict[str, Dict[str, int]] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        lines = [
+            "══════════════ 恢复调度统计 ══════════════",
+            f"  接管总数:       {self.taken_over}",
+            f"  重试成功:       {self.success}",
+            f"  达到死信:       {self.dead_letter}",
+            f"  本次仍失败:     {self.failed_after_recovery}",
+            f"  剩余待执行:     {self.still_pending}",
+        ]
+        if self.per_object:
+            lines.append("\n  按对象拆分:")
+            for oid, d in self.per_object.items():
+                lines.append(f"    {oid}: 成功={d.get('success',0)} 死信={d.get('dead_letter',0)} "
+                             f"失败={d.get('failed',0)}")
+        if self.per_event:
+            lines.append("\n  按事件拆分:")
+            for en, d in self.per_event.items():
+                lines.append(f"    {en}: 成功={d.get('success',0)} 死信={d.get('dead_letter',0)} "
+                             f"失败={d.get('failed',0)} 调用次数={d.get('calls',0)}")
+        lines.append("═════════════════════════════════════════")
+        return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────
+#  事务日志容器（带查询/持久化/时间线）
 # ─────────────────────────────────────────────────────────────
 
 @dataclass
@@ -242,6 +360,9 @@ class TransactionLog:
     def count_rolled_back(self) -> int:
         return sum(1 for e in self._logs.values() if e.status == SideEffectStatus.ROLLED_BACK)
 
+    def count_dead_letter(self) -> int:
+        return sum(1 for e in self._logs.values() if e.status == SideEffectStatus.DEAD_LETTER)
+
     def __len__(self) -> int:
         return len(self._logs)
 
@@ -274,7 +395,7 @@ class TransactionLog:
         if not entries:
             return f"【{title}】(空)\n"
 
-        cols = ["时间", "对象ID", "状态转换", "事件", "副作用状态", "重试", "错误"]
+        cols = ["时间", "对象ID", "状态转换", "事件", "副作用状态", "重试", "死信", "错误"]
         rows = []
         for e in entries:
             rows.append([
@@ -284,6 +405,7 @@ class TransactionLog:
                 e.event.value,
                 e.status.value,
                 str(e.retry_count),
+                "✓" if e.status == SideEffectStatus.DEAD_LETTER else "-",
                 e.last_error or "-",
             ])
 
@@ -295,8 +417,56 @@ class TransactionLog:
             for row in rows
         )
         total = f"共 {len(entries)} 条"
-        summary = f"SUCCESS={self.count_success()} FAILED={self.count_failed()} PENDING={self.count_pending()} ROLLED_BACK={self.count_rolled_back()}"
+        summary = (f"SUCCESS={self.count_success()} FAILED={self.count_failed()} "
+                   f"PENDING={self.count_pending()} ROLLED_BACK={self.count_rolled_back()} "
+                   f"DEAD={self.count_dead_letter()}")
         return f"【{title}】{total} | {summary}\n{header}\n{sep}\n{body}\n"
+
+    # ─── 时间线导出 ──────────────────────────────────────
+
+    def render_timeline(self, object_id: Optional[str] = None,
+                        entries: Optional[List[TransactionLogEntry]] = None) -> str:
+        if entries is None:
+            entries = self.all()
+        if object_id is not None:
+            entries = [e for e in entries if e.object_id == object_id]
+        if not entries:
+            header = f"【{object_id or '所有对象'} 时间线】(空)\n"
+            return header
+
+        entries_sorted = sorted(entries, key=lambda e: e.created_at)
+        first_oid = entries_sorted[0].object_id if object_id is None else object_id
+        oid_title = object_id or "所有对象"
+
+        lines: List[str] = [
+            f"╔══════════════════════════════════════════════════════════╗",
+            f"║  {oid_title} 完整时间线 ({len(entries_sorted)} 笔状态转换)",
+            f"╚══════════════════════════════════════════════════════════╝",
+        ]
+
+        for i, e in enumerate(entries_sorted, 1):
+            lines.append(f"\n  ┌─ #{i} 事务={e.transaction_id[:12]}… 事件={e.event.value}")
+            lines.append(f"  │  状态: {e.from_state.name} → {e.to_state.name}")
+            lines.append(f"  │  终态: {e.status.value}  重试次数: {e.retry_count}")
+            if e.last_error:
+                lines.append(f"  │  最后错误: {e.last_error[:80]}")
+            lines.append(f"  │")
+            all_events = sorted(e.attempt_timeline, key=lambda t: t.at)
+            for j, t in enumerate(all_events, 1):
+                prefix = f"  {('└' if j == len(all_events) else '├')}─"
+                ts = t.at.strftime("%H:%M:%S.%f")[:-3]
+                attempt_str = f" [attempt#{t.attempt_no}]" if t.attempt_no else ""
+                detail = t.detail or "(无细节)"
+                lines.append(f"{prefix}[{ts}] {t.type.value}{attempt_str}: {detail[:100]}")
+
+        lines.append("")
+        return "\n".join(lines)
+
+    def render_timeline_batch(self, object_ids: List[str]) -> str:
+        result = []
+        for oid in object_ids:
+            result.append(self.render_timeline(oid))
+        return "\n".join(result)
 
     # ─── 持久化 ──────────────────────────────────────────
 
