@@ -25,6 +25,7 @@ public class TransactionLog {
     }
 
     public static class Entry {
+        private final String objectId;
         private final String transactionId;
         private final State fromState;
         private final State toState;
@@ -36,7 +37,8 @@ public class TransactionLog {
         private volatile Instant completedAt;
         private volatile String lastError;
 
-        Entry(State from, State to, Event event, Object context) {
+        Entry(String objectId, State from, State to, Event event, Object context) {
+            this.objectId = objectId;
             this.transactionId = UUID.randomUUID().toString();
             this.fromState = from;
             this.toState = to;
@@ -47,6 +49,7 @@ public class TransactionLog {
             this.retryCount = new AtomicInteger(0);
         }
 
+        public String getObjectId() { return objectId; }
         public String getTransactionId() { return transactionId; }
         public State getFromState() { return fromState; }
         public State getToState() { return toState; }
@@ -82,8 +85,8 @@ public class TransactionLog {
 
     private final ConcurrentMap<String, Entry> logs = new ConcurrentHashMap<>();
 
-    public Entry createEntry(State from, State to, Event event, Object context) {
-        Entry entry = new Entry(from, to, event, context);
+    public Entry createEntry(String objectId, State from, State to, Event event, Object context) {
+        Entry entry = new Entry(objectId, from, to, event, context);
         logs.put(entry.getTransactionId(), entry);
         return entry;
     }

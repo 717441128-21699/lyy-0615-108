@@ -88,9 +88,10 @@ public class LockStateMachine implements StateMachine {
 
     @Override
     public TransitionResult fireEvent(Event event, Object context) {
-        State previous;
-        TransactionLog.Entry logEntry;
-        SideEffectHandler handler;
+        State previous = null;
+        State targetState = null;
+        TransactionLog.Entry logEntry = null;
+        SideEffectHandler handler = null;
 
         lock.lock();
         try {
@@ -104,11 +105,10 @@ public class LockStateMachine implements StateMachine {
             }
 
             Transition transition = transitionOpt.get();
-            logEntry = transactionLog.createEntry(
-                    transition.getFrom(), transition.getTo(), event, context);
-
             previous = currentState;
-            currentState = transition.getTo();
+            targetState = transition.getTo();
+            logEntry = transactionLog.createEntry(
+                    objectId, transition.getFrom(), targetState, event, context);
             handler = sideEffectHandlers.get(event);
 
             if (consistencyMode == ConsistencyMode.STRICT) {
@@ -117,7 +117,7 @@ public class LockStateMachine implements StateMachine {
                         handler.execute(
                                 logEntry.getTransactionId(),
                                 transition.getFrom(),
-                                transition.getTo(),
+                                targetState,
                                 event,
                                 context
                         );
@@ -133,20 +133,27 @@ public class LockStateMachine implements StateMachine {
                 } else {
                     logEntry.markSuccess();
                 }
-                return TransitionResult.success(previous, transition.getTo(), event);
+                currentState = targetState;
+                return TransitionResult.success(previous, targetState, event);
+            } else {
+                currentState = targetState;
             }
 
         } finally {
             lock.unlock();
         }
 
-        if (consistencyMode == ConsistencyMode.RELAXED && handler != null) {
+        if (previous == null || targetState == null || logEntry == null) {
+            throw new IllegalStateException("锁内未正确初始化 previous/target/logEntry");
+        }
+
+        if (handler != null) {
             Throwable sideEffectError = null;
             try {
                 handler.execute(
                         logEntry.getTransactionId(),
-                        logEntry.getFromState(),
-                        logEntry.getToState(),
+                        previous,
+                        targetState,
                         event,
                         context
                 );
@@ -158,13 +165,13 @@ public class LockStateMachine implements StateMachine {
 
             if (sideEffectError != null) {
                 return TransitionResult.successWithSideEffectError(
-                        previous, currentState, event, sideEffectError);
+                        previous, targetState, event, sideEffectError);
             }
-        } else if (consistencyMode == ConsistencyMode.RELAXED) {
+        } else {
             logEntry.markSuccess();
         }
 
-        return TransitionResult.success(previous, currentState, event);
+        return TransitionResult.success(previous, targetState, event);
     }
 
     @Override

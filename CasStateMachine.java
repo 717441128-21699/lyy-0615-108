@@ -100,7 +100,7 @@ public class CasStateMachine implements StateMachine {
 
             Transition transition = transitionOpt.get();
             TransactionLog.Entry logEntry = transactionLog.createEntry(
-                    transition.getFrom(), transition.getTo(), event, context);
+                    objectId, transition.getFrom(), transition.getTo(), event, context);
 
             List<String> newLogIds = new ArrayList<>(currentSnapshot.recentLogIds);
             if (newLogIds.size() >= MAX_RECENT_LOGS) {
