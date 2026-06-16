@@ -79,4 +79,57 @@ public class RecoveryResult {
         sb.append("═════════════════════════════════════════\n");
         return sb.toString();
     }
+
+    // v4.1 结构化导出 (对应 Python RecoveryResult.to_dict/to_json)
+    public java.util.Map<String, Object> toMap() {
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("taken_over", takenOver);
+        m.put("success", success);
+        m.put("dead_letter", deadLetter);
+        m.put("failed_after_recovery", failedAfterRecovery);
+        m.put("still_pending", stillPending);
+        m.put("per_object", new java.util.LinkedHashMap<>(perObject));
+        m.put("per_event", new java.util.LinkedHashMap<>(perEvent));
+        return m;
+    }
+
+    public String toJson() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n");
+        sb.append("  \"taken_over\": ").append(takenOver).append(",\n");
+        sb.append("  \"success\": ").append(success).append(",\n");
+        sb.append("  \"dead_letter\": ").append(deadLetter).append(",\n");
+        sb.append("  \"failed_after_recovery\": ").append(failedAfterRecovery).append(",\n");
+        sb.append("  \"still_pending\": ").append(stillPending).append(",\n");
+        sb.append("  \"per_object\": ").append(mapToJson(perObject)).append(",\n");
+        sb.append("  \"per_event\": ").append(mapToJson(perEvent)).append("\n");
+        sb.append("}");
+        return sb.toString();
+    }
+
+    private static String mapToJson(Map<String, Map<String, Integer>> outer) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{");
+        boolean first = true;
+        for (Map.Entry<String, Map<String, Integer>> e : outer.entrySet()) {
+            if (!first) sb.append(", ");
+            first = false;
+            sb.append("\n    \"").append(esc(e.getKey())).append("\": {");
+            boolean f2 = true;
+            for (Map.Entry<String, Integer> inner : e.getValue().entrySet()) {
+                if (!f2) sb.append(", ");
+                f2 = false;
+                sb.append("\"").append(esc(inner.getKey())).append("\": ")
+                  .append(inner.getValue());
+            }
+            sb.append("}");
+        }
+        if (!first) sb.append("\n  ");
+        sb.append("}");
+        return sb.toString();
+    }
+
+    private static String esc(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
 }

@@ -197,4 +197,184 @@ public class TransactionLog {
     public int size() {
         return logs.size();
     }
+
+    // ========== v4.1 运维排障入口 ==========
+
+    public String writeTimelineToFile(java.util.List<String> objectIds, String path)
+            throws java.io.IOException {
+        java.io.File parent = new java.io.File(path).getAbsoluteFile().getParentFile();
+        if (parent != null) parent.mkdirs();
+        StringBuilder sb = new StringBuilder();
+        for (String oid : objectIds) {
+            sb.append(renderTimeline(oid)).append("\n");
+        }
+        try (java.io.FileWriter w = new java.io.FileWriter(path, java.nio.charset.StandardCharsets.UTF_8)) {
+            w.write(sb.toString());
+        }
+        return path;
+    }
+
+    public java.util.Map<String, Object> diagnose(String objectId, State stateSnapshot,
+                                                  java.util.Set<Event> availableEvents,
+                                                  int recentLogLimit) {
+        java.util.List<Entry> entries = new java.util.ArrayList<>();
+        for (Entry e : logs.values()) if (objectId.equals(e.getObjectId())) entries.add(e);
+        entries.sort((a, b) -> b.getCreatedAt().compareTo(a.getCreatedAt()));
+        java.util.List<Entry> recent = entries.subList(0, Math.min(recentLogLimit, entries.size()));
+
+        long pnd = entries.stream().filter(e -> e.getSideEffectStatus() == SideEffectStatus.PENDING
+                || e.getSideEffectStatus() == SideEffectStatus.FAILED).count();
+        long dl = entries.stream().filter(e -> e.getSideEffectStatus() == SideEffectStatus.DEAD_LETTER).count();
+
+        java.util.Map<String, Object> d = new java.util.LinkedHashMap<>();
+        d.put("object_id", objectId);
+        d.put("current_state", stateSnapshot != null ? stateSnapshot.getDescription() : "(未知)");
+        java.util.List<String> ev = new java.util.ArrayList<>();
+        if (availableEvents != null)
+            for (Event e : availableEvents) ev.add(e.getDescription());
+        java.util.Collections.sort(ev);
+        d.put("available_events", ev);
+        d.put("log_total", entries.size());
+        d.put("pending_or_failed_count", pnd);
+        d.put("dead_letter_count", dl);
+
+        java.util.List<java.util.Map<String, Object>> recents = new java.util.ArrayList<>();
+        for (Entry e : recent) {
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("transaction_id", shortId(e.getTransactionId()));
+            m.put("event", e.getEvent().getDescription());
+            m.put("transition", e.getFromState().getDescription() + "→" + e.getToState().getDescription());
+            m.put("status", e.getSideEffectStatus().getDescription());
+            m.put("retry_count", e.getRetryCount());
+            if (e.getLastError() != null) {
+                String err = e.getLastError();
+                m.put("last_error", err.length() > 80 ? err.substring(0, 80) : err);
+            }
+            recents.add(m);
+        }
+        d.put("recent_logs", recents);
+
+        java.util.Map<String, String> pndReasons = new java.util.LinkedHashMap<>();
+        for (Entry e : entries) {
+            if (e.getSideEffectStatus() == SideEffectStatus.PENDING
+                    || e.getSideEffectStatus() == SideEffectStatus.FAILED) {
+                String reason = String.format("%s %s 已重试%d次: %s",
+                        e.getEvent().getDescription(),
+                        e.getSideEffectStatus().getDescription(),
+                        e.getRetryCount(),
+                        e.getLastError() != null ? e.getLastError() : "尚未执行");
+                if (reason.length() > 100) reason = reason.substring(0, 100);
+                pndReasons.put(shortId(e.getTransactionId()), reason);
+            }
+        }
+        if (!pndReasons.isEmpty()) d.put("pending_retry_reason", pndReasons);
+
+        java.util.Map<String, String> dlReasons = new java.util.LinkedHashMap<>();
+        for (Entry e : entries) {
+            if (e.getSideEffectStatus() == SideEffectStatus.DEAD_LETTER) {
+                String reason = String.format("%s 已重试%d次: %s",
+                        e.getEvent().getDescription(),
+                        e.getRetryCount(),
+                        e.getLastError() != null ? e.getLastError() : "达到次数上限");
+                if (reason.length() > 100) reason = reason.substring(0, 100);
+                dlReasons.put(shortId(e.getTransactionId()), reason);
+            }
+        }
+        if (!dlReasons.isEmpty()) d.put("dead_letter_reason", dlReasons);
+
+        if (entries.isEmpty()) {
+            d.put("warning", "对象 " + objectId + " 无任何事务日志（可能未创建或从未触发事件）");
+        }
+        return d;
+    }
+
+    public String renderDiagnosis(String objectId, State stateSnapshot,
+                                  java.util.Set<Event> availableEvents,
+                                  int recentLogLimit) {
+        java.util.Map<String, Object> d = diagnose(objectId, stateSnapshot, availableEvents, recentLogLimit);
+        StringBuilder sb = new StringBuilder();
+        String line = "═".repeat(54 + objectId.length());
+        sb.append("╔").append(line).append("╗\n");
+        sb.append("║  ").append("卡单诊断: ").append(objectId).append("  ║\n");
+        sb.append("╚").append(line).append("╝\n");
+        sb.append("  当前状态:        ").append(d.get("current_state")).append('\n');
+        Object ae = d.get("available_events");
+        @SuppressWarnings("unchecked")
+        java.util.List<String> aev = (java.util.List<String>) ae;
+        sb.append("  可用事件:        ").append(aev.isEmpty() ? "(无)" : String.join(", ", aev)).append('\n');
+        sb.append("  日志总数:        ").append(d.get("log_total")).append('\n');
+        sb.append("  待处理(P/F):     ").append(d.get("pending_or_failed_count")).append('\n');
+        sb.append("  死信(DL):        ").append(d.get("dead_letter_count")).append('\n');
+        if (d.containsKey("warning")) sb.append("  ⚠  ").append(d.get("warning")).append('\n');
+        if (d.containsKey("recent_logs")) {
+            sb.append("\n  最近 ").append(((java.util.List<?>) d.get("recent_logs")).size()).append(" 笔日志:\n");
+            for (Object o : (java.util.List<?>) d.get("recent_logs")) {
+                @SuppressWarnings("unchecked")
+                java.util.Map<String, Object> m = (java.util.Map<String, Object>) o;
+                sb.append("    · ").append(m.get("transition")).append(" via ").append(m.get("event"))
+                        .append(" → ").append(m.get("status")).append(" (重试").append(m.get("retry_count")).append("次)");
+                if (m.containsKey("last_error")) sb.append("  err=").append(m.get("last_error"));
+                sb.append('\n');
+            }
+        }
+        if (d.containsKey("pending_retry_reason")) {
+            sb.append("\n  待重试条目:\n");
+            for (java.util.Map.Entry<String, String> e : ((java.util.Map<String, String>) d.get("pending_retry_reason")).entrySet())
+                sb.append("    tx=").append(e.getKey()).append(": ").append(e.getValue()).append('\n');
+        }
+        if (d.containsKey("dead_letter_reason")) {
+            sb.append("\n  死信条目:\n");
+            for (java.util.Map.Entry<String, String> e : ((java.util.Map<String, String>) d.get("dead_letter_reason")).entrySet())
+                sb.append("    tx=").append(e.getKey()).append(": ").append(e.getValue()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    public String renderTimeline(String objectId) {
+        StringBuilder sb = new StringBuilder();
+        java.util.List<Entry> entries = new java.util.ArrayList<>();
+        for (Entry e : logs.values()) if (objectId == null || objectId.equals(e.getObjectId()))
+            entries.add(e);
+        entries.sort((a, b) -> a.getCreatedAt().compareTo(b.getCreatedAt()));
+        if (objectId != null) {
+            String bar = "═".repeat(50);
+            sb.append("╔").append(bar).append("╗\n")
+              .append("║  ").append(objectId).append(" 完整时间线 (").append(entries.size())
+              .append(" 笔状态转换)\n╚").append(bar).append("╝\n\n");
+        }
+        int i = 0;
+        for (Entry e : entries) {
+            i++;
+            sb.append("  ┌─ #").append(i).append(" 事务=").append(shortId(e.getTransactionId()))
+                    .append(" 事件=").append(e.getEvent().getDescription()).append('\n');
+            sb.append("  │  状态: ").append(e.getFromState().getDescription())
+                    .append(" → ").append(e.getToState().getDescription()).append('\n');
+            sb.append("  │  终态: ").append(e.getSideEffectStatus().getDescription())
+                    .append("  重试次数: ").append(e.getRetryCount()).append('\n');
+            if (e.getLastError() != null) {
+                String err = e.getLastError();
+                sb.append("  │  最后错误: ").append(err.length() > 80 ? err.substring(0, 80) : err).append('\n');
+            }
+            sb.append("  │\n");
+            java.util.List<TimelineEvent> events = new java.util.ArrayList<>(e.getAttemptTimeline());
+            events.sort((a, b) -> a.getAt().compareTo(b.getAt()));
+            for (int j = 0; j < events.size(); j++) {
+                TimelineEvent t = events.get(j);
+                String prefix = (j == events.size() - 1) ? "  └─" : "  ├─";
+                String ts = t.getAt().toString().substring(11, 23);
+                String attempt = t.getAttemptNo() != null ? " [attempt#" + t.getAttemptNo() + "]" : "";
+                String detail = t.getDetail() != null ? t.getDetail() : "(无细节)";
+                if (detail.length() > 100) detail = detail.substring(0, 100);
+                sb.append(prefix).append("[").append(ts).append("] ")
+                        .append(t.getType().getDescription()).append(attempt).append(": ").append(detail).append('\n');
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String shortId(String tx) {
+        if (tx == null || tx.length() <= 12) return tx;
+        return tx.substring(0, 12) + "…";
+    }
 }

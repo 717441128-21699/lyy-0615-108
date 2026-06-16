@@ -54,6 +54,9 @@ public class LockStateMachine implements StateMachine {
     @Override public State getCurrentState() { return currentState; }
     @Override public TransactionLog getTransactionLog() { return transactionLog; }
 
+    public ConsistencyMode getConsistencyMode() { return consistencyMode; }
+    public Set<String> getIdempotentDone() { return idempotentDone; }
+
     @Override
     public Optional<Transition> findTransition(State from, Event event) {
         List<Transition> candidates = transitionMap.get(event);

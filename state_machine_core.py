@@ -308,6 +308,20 @@ class RecoveryResult:
         lines.append("═════════════════════════════════════════")
         return "\n".join(lines)
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "taken_over": self.taken_over,
+            "success": self.success,
+            "dead_letter": self.dead_letter,
+            "failed_after_recovery": self.failed_after_recovery,
+            "still_pending": self.still_pending,
+            "per_object": dict(self.per_object),
+            "per_event": dict(self.per_event),
+        }
+
+    def to_json(self, indent: int = 2, ensure_ascii: bool = False) -> str:
+        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=ensure_ascii)
+
 
 # ─────────────────────────────────────────────────────────────
 #  事务日志容器（带查询/持久化/时间线）
@@ -467,6 +481,104 @@ class TransactionLog:
         for oid in object_ids:
             result.append(self.render_timeline(oid))
         return "\n".join(result)
+
+    # ─── 运维排障 ────────────────────────────────────────
+
+    def write_timeline_to_file(self, object_ids: List[str], path: str,
+                               mode: str = "w") -> str:
+        """把一批对象的时间线写盘，返回写入文件路径。"""
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        text = self.render_timeline_batch(object_ids)
+        with open(path, mode, encoding="utf-8") as f:
+            f.write(text)
+            f.write("\n")
+        return path
+
+    def diagnose(self, object_id: str, state_snapshot: Optional[State] = None,
+                 available_events: Optional[Set[Event]] = None,
+                 recent_log_limit: int = 5) -> Dict[str, Any]:
+        """卡单诊断：返回结构化 dict，包含当前状态/可用事件/最近日志/待重试/死信原因。"""
+        entries = [e for e in self.all() if e.object_id == object_id]
+        entries_sorted = sorted(entries, key=lambda e: e.created_at, reverse=True)
+        recent = entries_sorted[:recent_log_limit]
+
+        pending_retry = [e for e in entries
+                         if e.status in (SideEffectStatus.PENDING, SideEffectStatus.FAILED)]
+        dead_letters = [e for e in entries if e.status == SideEffectStatus.DEAD_LETTER]
+
+        def _entry_summary(e: TransactionLogEntry) -> Dict[str, Any]:
+            return {
+                "transaction_id": e.transaction_id[:12] + "…" if len(e.transaction_id) > 12 else e.transaction_id,
+                "event": e.event.value,
+                "transition": f"{e.from_state.value}→{e.to_state.value}",
+                "status": e.status.value,
+                "retry_count": e.retry_count,
+                "created_at": e.created_at.strftime("%H:%M:%S.%f")[:-3],
+                "completed_at": (e.completed_at.strftime("%H:%M:%S.%f")[:-3]
+                                 if e.completed_at else None),
+                "last_error": (e.last_error[:80] if e.last_error else None),
+            }
+
+        diagnosis: Dict[str, Any] = {
+            "object_id": object_id,
+            "current_state": state_snapshot.value if state_snapshot else "(未知)",
+            "available_events": sorted([ev.value for ev in (available_events or set())]),
+            "log_total": len(entries),
+            "pending_or_failed_count": len(pending_retry),
+            "dead_letter_count": len(dead_letters),
+            "recent_logs": [_entry_summary(e) for e in recent],
+        }
+        if pending_retry:
+            diagnosis["pending_retry_reason"] = {
+                e.transaction_id[:12] + "…":
+                    f"{e.event.value} {e.status.value} 已重试{e.retry_count}次: "
+                    f"{(e.last_error or '尚未执行')[:80]}"
+                for e in pending_retry
+            }
+        if dead_letters:
+            diagnosis["dead_letter_reason"] = {
+                e.transaction_id[:12] + "…":
+                    f"{e.event.value} 已重试{e.retry_count}次: "
+                    f"{(e.last_error or '达到次数上限')[:80]}"
+                for e in dead_letters
+            }
+        if not entries:
+            diagnosis["warning"] = f"对象 {object_id} 无任何事务日志（可能未创建或从未触发事件）"
+        return diagnosis
+
+    def render_diagnosis(self, object_id: str, state_snapshot: Optional[State] = None,
+                         available_events: Optional[Set[Event]] = None,
+                         recent_log_limit: int = 5) -> str:
+        d = self.diagnose(object_id, state_snapshot, available_events, recent_log_limit)
+        lines = [
+            f"╔══════════════════ 卡单诊断: {d['object_id']} ══════════════════╗",
+            f"  当前状态:        {d['current_state']}",
+            f"  可用事件:        {', '.join(d['available_events']) if d['available_events'] else '(无)'}",
+            f"  日志总数:        {d['log_total']}",
+            f"  待处理(P/F):     {d['pending_or_failed_count']}",
+            f"  死信(DL):        {d['dead_letter_count']}",
+        ]
+        if "warning" in d:
+            lines.append(f"  ⚠  {d['warning']}")
+        if d["recent_logs"]:
+            lines.append(f"\n  最近 {len(d['recent_logs'])} 笔日志:")
+            for e in d["recent_logs"]:
+                lines.append(
+                    f"    · [{e['created_at']}] {e['transition']} via {e['event']} "
+                    f"→ {e['status']} (重试{e['retry_count']}次)"
+                    + (f"  err={e['last_error']}" if e["last_error"] else "")
+                )
+        if "pending_retry_reason" in d:
+            lines.append("\n  待重试条目:")
+            for k, v in d["pending_retry_reason"].items():
+                lines.append(f"    tx={k}: {v}")
+        if "dead_letter_reason" in d:
+            lines.append("\n  死信条目:")
+            for k, v in d["dead_letter_reason"].items():
+                lines.append(f"    tx={k}: {v}")
+        lines.append("╚" + "═" * (54 + len(d['object_id'])) + "╝")
+        return "\n".join(lines)
 
     # ─── 持久化 ──────────────────────────────────────────
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import shutil
 import sys
@@ -57,9 +58,11 @@ def run_tests():
     test_15_timeline_export_batch()
     test_16_per_event_retry_policy()
     test_17_pending_after_restore_is_handled()
+    test_18_timeline_write_to_file_and_json_report()
+    test_19_diagnose_stuck_order()
 
     print("\n" + "=" * 64)
-    print("  全部 17 项测试通过 [OK]")
+    print("  全部 19 项测试通过 [OK]")
     print("=" * 64)
 
 
@@ -701,6 +704,8 @@ def run_demos():
     demo_3_backoff_detail()
     demo_4_recovery_background_style()
     demo_5_per_event_policies_live()
+    demo_6_register_policy_then_recovery()
+    demo_7_recovery_report_json_export()
 
 
 def demo_1_global_view():
@@ -935,6 +940,224 @@ def demo_5_per_event_policies_live():
     assert counter["pay"] == 6 and counter["ship"] == 10
     assert log.count_dead_letter() == 4
     assert log.count_pending() == 0
+
+
+# ---------- 新增测试 18~19 (v4.1 运维排障) ----------
+
+def test_18_timeline_write_to_file_and_json_report():
+    print("[测试18] 运维 - 时间线写盘 + 恢复调度 JSON 报告导出")
+    import json as _json
+    tmp = tempfile.mkdtemp(prefix="sm_tl_report_")
+    try:
+        mgr = StateMachineManager(ORDER_TRANSITIONS,
+                                  lock_mode=LockStateMachine.Mode.RELAXED)
+        calls: Dict[str, int] = {"A": 0, "B": 0}
+
+        def always_fail(tx, f, t, e, c):
+            oid = c if isinstance(c, str) else c.get("oid", "X")
+            calls[oid] = calls.get(oid, 0) + 1
+            raise RuntimeError(f"{oid} 网关持续不可用")
+
+        mgr.register_side_effect(Event.PAY, always_fail)
+        mgr.set_retry_policy(Event.PAY, RetryPolicy(
+            max_retries=2, base_backoff_ms=2, max_backoff_ms=10,
+            exponential=False, jitter=False))
+
+        for o in ["RPT-A", "RPT-B"]:
+            mgr.get_or_create(o).fire_event(Event.PAY, context=o)
+
+        tl_path = os.path.join(tmp, "timeline.txt")
+        written = mgr.write_timeline_to_file(["RPT-A", "RPT-B"], tl_path)
+        assert os.path.abspath(written) == os.path.abspath(tl_path)
+        with open(tl_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        assert "RPT-A" in content and "RPT-B" in content
+        assert "状态转换" in content and "开始尝试" in content
+        print(f"  时间线写入: {tl_path}  ({len(content)} bytes)")
+
+        res = mgr.run_recovery()
+        json_path = os.path.join(tmp, "report.json")
+        report_path = mgr.write_recovery_report(res, json_path, extra={
+            "environment": "test-18", "run_by": "pytest"
+        })
+        assert os.path.abspath(report_path) == os.path.abspath(json_path)
+        with open(json_path, "r", encoding="utf-8") as f:
+            payload = _json.load(f)
+        assert payload["extra"]["environment"] == "test-18"
+        assert payload["summary"]["taken_over"] == 2
+        assert payload["summary"]["dead_letter"] == 2
+        print(f"  JSON 报告写入: {json_path}")
+        print(f"    summary.taken_over={payload['summary']['taken_over']} "
+              f"success={payload['summary']['success']} "
+              f"dead_letter={payload['summary']['dead_letter']}")
+
+        # to_json() 直接输出
+        json_str = res.to_json(ensure_ascii=False)
+        parsed = _json.loads(json_str)
+        assert parsed["taken_over"] == 2 and parsed["dead_letter"] == 2
+        print(f"  RecoveryResult.to_json() OK, parsed.taken_over={parsed['taken_over']}")
+        print("  [OK] 时间线写盘 + JSON 报告导出完整\n")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_19_diagnose_stuck_order():
+    print("[测试19] 运维 - 单个对象卡单诊断 (当前状态/可用事件/最近日志/死信原因)")
+    mgr = StateMachineManager(ORDER_TRANSITIONS,
+                              lock_mode=LockStateMachine.Mode.RELAXED)
+
+    def always_fail(tx, f, t, e, c):
+        raise RuntimeError("持久故障 - 卡单样本")
+
+    mgr.register_side_effect(Event.PAY, always_fail)
+    mgr.set_retry_policy(Event.PAY, RetryPolicy(
+        max_retries=2, base_backoff_ms=1, max_backoff_ms=5,
+        exponential=False, jitter=False))
+
+    # D-1: 死信
+    sm1 = mgr.get_or_create("D-1")
+    sm1.fire_event(Event.PAY)
+    mgr.run_recovery()
+
+    # D-2: 刚 fire 完 FAILED(还没进入恢复调度)
+    mgr.register_side_effect(Event.SHIP, lambda *a, **k: None)
+    sm2 = mgr.get_or_create("D-2")
+    sm2.fire_event(Event.PAY)
+
+    # D-3: 尚未创建对象
+    diag_dl = mgr.diagnose("D-1")
+    assert diag_dl["current_state"] == State.PAID.value
+    assert diag_dl["dead_letter_count"] >= 1
+    assert diag_dl["pending_or_failed_count"] == 0
+    print(f"  D-1 (死信) state={diag_dl['current_state']} "
+          f"avail={diag_dl['available_events']} DL={diag_dl['dead_letter_count']}")
+    assert "dead_letter_reason" in diag_dl and len(diag_dl["dead_letter_reason"]) == 1
+
+    diag_fail = mgr.diagnose("D-2")
+    assert diag_fail["pending_or_failed_count"] >= 1
+    assert "pending_retry_reason" in diag_fail
+    print(f"  D-2 (待重试) P/F={diag_fail['pending_or_failed_count']} "
+          f"recent_logs={len(diag_fail['recent_logs'])}")
+
+    diag_missing = mgr.diagnose("D-NOT-EXIST")
+    assert "warning" in diag_missing
+    print(f"  D-NOT-EXIST warning={diag_missing['warning']}")
+
+    # render_diagnosis 输出人类可读
+    text = mgr.render_diagnosis("D-1")
+    assert "卡单诊断: D-1" in text
+    assert "当前状态" in text and "死信条目" in text
+    print(f"  render_diagnosis('D-1') 长度={len(text)} chars, 首行包含 '卡单诊断'")
+    print("  [OK] 卡单诊断正常识别: 死信 / 待重试 / 对象缺失\n")
+
+
+# ---------- 新增演示 6~7 (v4.1 运维排障) ----------
+
+def demo_6_register_policy_then_recovery():
+    print("\n" + "-" * 70)
+    print("演示6: 策略只注册一次, 持久化/恢复/恢复调度全链路自动生效")
+    print("-" * 70)
+    tmp = tempfile.mkdtemp(prefix="sm_demo_policy_")
+    try:
+        calls: Dict[str, int] = {"pay": 0, "ship": 0}
+
+        def always_fail(tx, f, t, e, c):
+            key = "pay" if e == Event.PAY else "ship"
+            calls[key] = calls.get(key, 0) + 1
+            raise RuntimeError(f"{e.value} 持续不可用")
+
+        # [运行A] 创建 Manager, 只注册一次策略
+        mgr_a = StateMachineManager(ORDER_TRANSITIONS,
+                                    lock_mode=LockStateMachine.Mode.RELAXED)
+        mgr_a.register_side_effect(Event.PAY, always_fail)
+        mgr_a.register_side_effect(Event.SHIP, always_fail)
+
+        # 注册策略: PAY=线性2次, SHIP=指数4次
+        mgr_a.set_retry_policy(Event.PAY, RetryPolicy(
+            max_retries=2, base_backoff_ms=3, max_backoff_ms=30,
+            exponential=False, jitter=False))
+        mgr_a.set_retry_policy(Event.SHIP, RetryPolicy(
+            max_retries=4, base_backoff_ms=2, max_backoff_ms=80,
+            exponential=True, jitter=False))
+
+        for o in ["POL-A", "POL-B"]:
+            sm = mgr_a.get_or_create(o)
+            sm.fire_event(Event.PAY)
+            if sm.current_state == State.PAID:
+                sm.fire_event(Event.SHIP)
+
+        log_a = mgr_a.build_unified_log()
+        print(f"  [运行A] 首次 fire 后: PENDING={log_a.count_pending()} "
+              f"FAILED={log_a.count_failed()} SUCCESS={log_a.count_success()}")
+
+        # 持久化 (快照里会自动带上 event_policies)
+        mgr_a.persist(tmp)
+        print(f"  [快照] event_policies 已写入 state_machines.json")
+
+        # [运行B] 恢复, 不再手动传任何策略, 直接 run_recovery()
+        restored, _ = StateMachineManager.restore(
+            tmp, ORDER_TRANSITIONS,
+            side_effect_registry={Event.PAY: always_fail, Event.SHIP: always_fail},
+        )
+        print(f"  [运行B] 恢复完成, 未额外传任何策略")
+        res = restored.run_recovery()  # <-- 关键: 不传 per_event_policies, 靠注册的生效
+        print()
+        print(res.summary())
+        log_b = restored.build_unified_log()
+        print()
+        print(f"  [最终] PAY 调用={calls['pay']} (预期 2*3=6)   "
+              f"SHIP 调用={calls['ship']} (预期 2*5=10)")
+        print(f"  [最终] 死信={log_b.count_dead_letter()} (预期 4)   "
+              f"PENDING={log_b.count_pending()} (预期 0)")
+        assert calls["pay"] == 2 * 3
+        assert calls["ship"] == 2 * 5
+        assert log_b.count_dead_letter() == 4
+        assert log_b.count_pending() == 0
+        print("  [OK] 策略只注册一次, 持久化+恢复+恢复调度全程自动生效")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def demo_7_recovery_report_json_export():
+    print("\n" + "-" * 70)
+    print("演示7: 恢复调度 JSON 报告导出（可接监控/工单）")
+    print("-" * 70)
+    import json as _json
+    tmp = tempfile.mkdtemp(prefix="sm_demo_report_")
+    try:
+        mgr = StateMachineManager(ORDER_TRANSITIONS,
+                                  lock_mode=LockStateMachine.Mode.RELAXED)
+
+        def always_fail(tx, f, t, e, c):
+            raise RuntimeError(f"{e.value} 持续不可用")
+
+        mgr.register_side_effect(Event.PAY, always_fail)
+        mgr.set_retry_policy(Event.PAY, RetryPolicy(
+            max_retries=2, base_backoff_ms=3, max_backoff_ms=10,
+            exponential=False, jitter=False))
+        for o in ["RPT-1", "RPT-2", "RPT-3"]:
+            mgr.get_or_create(o).fire_event(Event.PAY)
+
+        res = mgr.run_recovery()
+        path = os.path.join(tmp, "recovery_report.json")
+        mgr.write_recovery_report(res, path, extra={
+            "operator": "ops-bot",
+            "environment": "staging",
+            "trigger": "cron_hourly",
+        })
+        print(f"  报告路径: {path}")
+        with open(path, "r", encoding="utf-8") as f:
+            payload = _json.load(f)
+        print("  报告内容 (节选):")
+        print("  ", _json.dumps(payload["summary"], ensure_ascii=False, indent=4)
+              .replace("\n", "\n    "))
+        print(f"    extra={_json.dumps(payload['extra'], ensure_ascii=False)}")
+        assert payload["summary"]["taken_over"] == 3
+        assert payload["summary"]["dead_letter"] == 3
+        assert payload["extra"]["environment"] == "staging"
+        print("  [OK] JSON 报告完整 (可直接 POST 到监控/工单 API)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ---------- 工具 ----------

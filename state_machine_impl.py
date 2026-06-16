@@ -491,6 +491,13 @@ class StateMachineManager:
         for sm in self._machines.values():
             sm.set_retry_policy(evt, policy)
 
+    def set_default_retry_policy(self, policy: RetryPolicy):
+        for sm in self._machines.values():
+            sm.set_default_retry_policy(policy)
+
+    def _get_registered_policies(self) -> Dict[Event, RetryPolicy]:
+        return dict(self._event_policies_registry)
+
     def get_or_create(self, object_id: str,
                       initial_state: State = State.PENDING) -> StateMachine:
         with self._manager_lock:
@@ -542,6 +549,38 @@ class StateMachineManager:
 
     def render_timeline_batch(self, object_ids: List[str]) -> str:
         return self.build_unified_log().render_timeline_batch(object_ids)
+
+    # ─── 运维入口：时间线写盘 / 报告导出 / 单对象诊断 ────────
+
+    def write_timeline_to_file(self, object_ids: List[str], path: str,
+                               mode: str = "w") -> str:
+        return self.build_unified_log().write_timeline_to_file(object_ids, path, mode)
+
+    def diagnose(self, object_id: str, recent_log_limit: int = 5) -> Dict[str, Any]:
+        sm = self.get(object_id)
+        state = sm.current_state if sm else None
+        avail = sm.available_events() if sm else set()
+        return self.build_unified_log().diagnose(object_id, state, avail, recent_log_limit)
+
+    def render_diagnosis(self, object_id: str, recent_log_limit: int = 5) -> str:
+        sm = self.get(object_id)
+        state = sm.current_state if sm else None
+        avail = sm.available_events() if sm else set()
+        return self.build_unified_log().render_diagnosis(object_id, state, avail, recent_log_limit)
+
+    def write_recovery_report(self, result: RecoveryResult, path: str,
+                              extra: Optional[Dict[str, Any]] = None) -> str:
+        payload: Dict[str, Any] = {
+            "generated_at": datetime.now().isoformat(),
+            "summary": result.to_dict(),
+        }
+        if extra:
+            payload["extra"] = dict(extra)
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return path
 
     # ─── 全局恢复调度 ──────────────────────────────────────
 
